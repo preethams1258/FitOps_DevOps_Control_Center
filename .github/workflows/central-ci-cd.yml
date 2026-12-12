@@ -1,0 +1,156 @@
+name: FitOps Central CI-CD
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_owner:
+        description: GitHub owner of the application repository
+        required: true
+        type: string
+      target_repo:
+        description: Application repository name
+        required: true
+        type: string
+      target_ref:
+        description: Branch, tag, or commit to validate
+        required: true
+        default: main
+        type: string
+
+permissions:
+  contents: read
+  security-events: write
+  packages: write
+
+concurrency:
+  group: central-${{ inputs.target_owner }}-${{ inputs.target_repo }}-${{ inputs.target_ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate target application
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Control Center
+        uses: actions/checkout@v4
+
+      - name: Checkout target application
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.target_owner }}/${{ inputs.target_repo }}
+          ref: ${{ inputs.target_ref }}
+          token: ${{ secrets.TARGET_REPO_TOKEN }}
+          path: target
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: target/requirements.txt
+
+      - name: Install target dependencies and test tools
+        working-directory: target
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest bandit
+
+      - name: Compile application
+        working-directory: target
+        run: python -m compileall -q app
+
+      - name: Run application tests
+        working-directory: target
+        run: pytest -q tests/test_calculations.py
+
+      - name: Run ML validation tests
+        working-directory: target
+        run: pytest -q tests/test_ml_validation.py
+
+      - name: Secret scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_SUMMARY: true
+
+      - name: Python security scan
+        working-directory: target
+        run: bandit -r app -ll
+
+      - name: Dependency and filesystem scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: target
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+
+      - name: Build target Docker image
+        run: docker build -t fitops-target:${{ github.sha }} target
+
+  publish:
+    name: Publish validated image
+    needs: validate
+    if: ${{ inputs.target_ref == 'main' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout target application
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.target_owner }}/${{ inputs.target_repo }}
+          ref: ${{ inputs.target_ref }}
+          token: ${{ secrets.TARGET_REPO_TOKEN }}
+          path: target
+
+      - name: Login to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Build and publish
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/${{ inputs.target_repo }}
+        run: |
+          docker build -t "$IMAGE:${{ github.sha }}" target
+          docker push "$IMAGE:${{ github.sha }}"
+
+  deployment-config:
+    name: Check deployment configuration
+    needs: publish
+    if: ${{ inputs.target_ref == 'main' }}
+    runs-on: ubuntu-latest
+    outputs:
+      configured: ${{ steps.check.outputs.configured }}
+    steps:
+      - id: check
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          if [ -n "$DEPLOY_HOST" ] && [ -n "$DEPLOY_USER" ] && [ -n "$DEPLOY_SSH_KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "Deployment secrets are not configured; image publish completed, deployment skipped."
+          fi
+
+  deploy:
+    name: Deploy validated application
+    needs: [publish, deployment-config]
+    if: ${{ inputs.target_ref == 'main' && needs.deployment-config.outputs.configured == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy container on Ubuntu server
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          script: |
+            echo "${{ secrets.GHCR_READ_TOKEN }}" | docker login ghcr.io -u "${{ github.repository_owner }}" --password-stdin
+            docker pull ghcr.io/${{ github.repository_owner }}/${{ inputs.target_repo }}:${{ github.sha }}
+            docker stop fitops-app || true
+            docker rm fitops-app || true
+            docker run -d --name fitops-app --restart unless-stopped -p 80:8000 \
+              ghcr.io/${{ github.repository_owner }}/${{ inputs.target_repo }}:${{ github.sha }}
+            sleep 8
+            curl --fail http://localhost/api/health

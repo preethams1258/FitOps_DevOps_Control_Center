@@ -1,0 +1,47 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FitOps CI/CD Control Center</title><style>
+*{box-sizing:border-box}body{margin:0;background:#f5f7fb;color:#172033;font-family:Inter,system-ui,Arial}
+main{max-width:1200px;margin:32px auto;padding:0 20px}header{display:flex;justify-content:space-between;align-items:center;gap:12px}
+h1{margin:0;font-size:27px}.muted{color:#68758b;font-size:13px}.status{padding:6px 10px;border-radius:20px;background:#e0f2fe;color:#075985;font-size:12px}
+.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin:22px 0}
+.card{background:white;border:1px solid #e2e8f0;border-radius:14px;padding:18px;box-shadow:0 5px 18px #0f172a08}
+.metric{font-size:27px;font-weight:750;margin-top:8px}.layout{display:grid;grid-template-columns:1.3fr .7fr;gap:16px}
+button{border:0;background:#2563eb;color:white;border-radius:8px;padding:9px 13px;cursor:pointer}
+.run{padding:13px 0;border-bottom:1px solid #edf0f5;cursor:pointer}.run:last-child{border:0}
+.tag{font-size:11px;border-radius:20px;padding:4px 8px;background:#e2e8f0}.success{background:#dcfce7;color:#166534}.failure{background:#fee2e2;color:#991b1b}.queued{background:#fef3c7;color:#92400e}
+.stage{display:flex;justify-content:space-between;gap:10px;padding:10px 0;border-bottom:1px solid #edf0f5;font-size:13px}
+a{color:#2563eb;text-decoration:none}pre{white-space:pre-wrap;word-break:break-word;background:#f8fafc;padding:12px;border-radius:8px;font-size:12px}
+@media(max-width:850px){.grid{grid-template-columns:repeat(2,1fr)}.layout{grid-template-columns:1fr}}
+</style></head><body><main>
+<header><div><h1>FitOps CI/CD Control Center</h1><div class="muted">Commit-level workflow and deployment observability</div></div><div><span id="connection" class="status">Connecting…</span> <button onclick="load()">Refresh</button></div></header>
+<div class="grid">
+<div class="card"><div class="muted">Workflow runs</div><div class="metric" id="total">—</div></div>
+<div class="card"><div class="muted">Successful</div><div class="metric" id="passed">—</div></div>
+<div class="card"><div class="muted">Failed</div><div class="metric" id="failed">—</div></div>
+<div class="card"><div class="muted">Latest commit</div><div class="metric" style="font-size:18px" id="sha">—</div></div>
+</div>
+<div class="layout">
+<section class="card"><h2>Commit & workflow executions</h2><div class="muted">Select a run to inspect its jobs and stage statuses. Auto-refreshes every 20 seconds.</div><div id="runs">Loading GitHub Actions runs…</div></section>
+<section class="card"><h2>Execution details</h2><div class="muted" id="detailTitle">Select a workflow run</div><div id="detail"></div></section>
+</div>
+<p class="muted">Data is fetched from the configured GitHub repository using the GitHub Actions API. This dashboard does not fabricate run or stage statuses. Full job logs remain available through GitHub Actions.</p>
+</main><script>
+const $=id=>document.getElementById(id);let currentRuns=[];
+function tag(s){let c=["success","failure"].includes(s)?" "+s:(["queued","in_progress"].includes(s)?" queued":"");return `<span class="tag${c}">${s||"unknown"}</span>`}
+function time(s){return s?new Date(s).toLocaleString():"—"}
+async function api(p){let r=await fetch("/api/"+p);let d=await r.json();if(!r.ok)throw new Error(d.detail||"API error");return d}
+async function load(){try{
+const [cfg,data]=await Promise.all([api("config"),api("runs")]);currentRuns=data.workflow_runs||[];
+$("connection").textContent=cfg.configured?`GitHub: ${cfg.owner}/${cfg.repo}`:"Repository not configured";
+$("total").textContent=currentRuns.length;$("passed").textContent=currentRuns.filter(x=>x.conclusion==="success").length;
+$("failed").textContent=currentRuns.filter(x=>x.conclusion==="failure").length;
+$("sha").textContent=currentRuns[0]?.head_sha?.slice(0,8)||"—";
+$("runs").innerHTML=currentRuns.map(x=>`<div class="run" onclick="showRun(${x.id})"><div style="display:flex;justify-content:space-between;gap:8px"><b>${x.name}</b>${tag(x.status==="completed"?x.conclusion:x.status)}</div><div class="muted">${x.head_branch} · ${x.head_sha.slice(0,8)} · ${time(x.created_at)}</div><div class="muted">${x.head_commit?.message||""}</div></div>`).join("")||"No workflow runs found.";
+}catch(e){$("connection").textContent="Connection error";$("runs").textContent=e.message}}
+async function showRun(id){try{const d=await api("runs/"+id);const r=d.run;$("detailTitle").textContent=`${r.name} · ${r.head_sha.slice(0,8)} · ${r.head_branch}`;
+$("detail").innerHTML=`<p>${tag(r.status==="completed"?r.conclusion:r.status)} · Started ${time(r.run_started_at||r.created_at)}</p>
+${(d.jobs||[]).map(j=>`<div class="stage"><span><b>${j.name}</b></span>${tag(j.conclusion||j.status)}</div>${(j.steps||[]).map(st=>`<div class="stage" style="padding-left:18px"><span>${st.name}</span>${tag(st.conclusion||st.status)}</div>`).join("")}`).join("")}
+<p><a href="${r.html_url}" target="_blank" rel="noreferrer">Open full workflow and logs in GitHub ↗</a></p>`;
+}catch(e){$("detail").textContent=e.message}}
+load();setInterval(load,20000);
+</script></body></html>
