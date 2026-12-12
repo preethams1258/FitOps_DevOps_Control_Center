@@ -1,3 +1,4 @@
+
 name: FitOps Central CI-CD
 
 on:
@@ -106,13 +107,13 @@ jobs:
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
 
       - name: Build and publish
-  env:
-    OWNER: ${{ github.repository_owner }}
-    REPO: ${{ inputs.target_repo }}
-  run: |
-    IMAGE="ghcr.io/$(echo "$OWNER" | tr '[:upper:]' '[:lower:]')/$(echo "$REPO" | tr '[:upper:]' '[:lower:]')"
-    docker build -t "$IMAGE:${{ github.sha }}" target
-    docker push "$IMAGE:${{ github.sha }}"
+        env:
+          OWNER: ${{ github.repository_owner }}
+          REPO: ${{ inputs.target_repo }}
+        run: |
+          IMAGE="ghcr.io/$(echo "$OWNER" | tr '[:upper:]' '[:lower:]')/$(echo "$REPO" | tr '[:upper:]' '[:lower:]')"
+          docker build -t "$IMAGE:${{ github.sha }}" target
+          docker push "$IMAGE:${{ github.sha }}"
 
   deployment-config:
     name: Check deployment configuration
@@ -123,6 +124,7 @@ jobs:
       configured: ${{ steps.check.outputs.configured }}
     steps:
       - id: check
+        name: Check deployment secrets
         env:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
@@ -132,7 +134,7 @@ jobs:
             echo "configured=true" >> "$GITHUB_OUTPUT"
           else
             echo "configured=false" >> "$GITHUB_OUTPUT"
-            echo "Deployment secrets are not configured; image publish completed, deployment skipped."
+            echo "Deployment secrets are not configured; deployment skipped."
           fi
 
   deploy:
@@ -147,7 +149,7 @@ jobs:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
           key: ${{ secrets.DEPLOY_SSH_KEY }}
-                    script: |
+          script: |
             IMAGE="ghcr.io/${{ github.repository_owner }}/${{ inputs.target_repo }}"
             IMAGE=$(echo "$IMAGE" | tr '[:upper:]' '[:lower:]')
 
