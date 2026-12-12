@@ -106,11 +106,13 @@ jobs:
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
 
       - name: Build and publish
-        env:
-          IMAGE: ghcr.io/${{ github.repository_owner }}/${{ inputs.target_repo }}
-        run: |
-          docker build -t "$IMAGE:${{ github.sha }}" target
-          docker push "$IMAGE:${{ github.sha }}"
+  env:
+    OWNER: ${{ github.repository_owner }}
+    REPO: ${{ inputs.target_repo }}
+  run: |
+    IMAGE="ghcr.io/$(echo "$OWNER" | tr '[:upper:]' '[:lower:]')/$(echo "$REPO" | tr '[:upper:]' '[:lower:]')"
+    docker build -t "$IMAGE:${{ github.sha }}" target
+    docker push "$IMAGE:${{ github.sha }}"
 
   deployment-config:
     name: Check deployment configuration
@@ -145,12 +147,14 @@ jobs:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
           key: ${{ secrets.DEPLOY_SSH_KEY }}
-          script: |
+                    script: |
+            IMAGE="ghcr.io/${{ github.repository_owner }}/${{ inputs.target_repo }}"
+            IMAGE=$(echo "$IMAGE" | tr '[:upper:]' '[:lower:]')
+
             echo "${{ secrets.GHCR_READ_TOKEN }}" | docker login ghcr.io -u "${{ github.repository_owner }}" --password-stdin
-            docker pull ghcr.io/${{ github.repository_owner }}/${{ inputs.target_repo }}:${{ github.sha }}
+            docker pull "$IMAGE:${{ github.sha }}"
             docker stop fitops-app || true
             docker rm fitops-app || true
-            docker run -d --name fitops-app --restart unless-stopped -p 80:8000 \
-              ghcr.io/${{ github.repository_owner }}/${{ inputs.target_repo }}:${{ github.sha }}
+            docker run -d --name fitops-app --restart unless-stopped -p 80:8000 "$IMAGE:${{ github.sha }}"
             sleep 8
             curl --fail http://localhost/api/health
