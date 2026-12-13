@@ -35,7 +35,7 @@ jobs:
             const controlOwner = process.env.CONTROL_OWNER;
             const controlRepo = process.env.CONTROL_REPO;
 
-            const context = "FitOps Central CI";
+            const statusContext = "FitOps Central CI";
 
             const prs = await github.paginate(
               github.rest.pulls.list,
@@ -65,7 +65,7 @@ jobs:
               );
 
               const previous = statuses.find(
-                status => status.context === context
+                status => status.context === statusContext
               );
 
               if (previous) {
@@ -92,7 +92,7 @@ jobs:
                 repo: targetRepo,
                 sha,
                 state: "pending",
-                context,
+                context: statusContext,
                 description: "Central CI validation queued"
               });
 
