@@ -83,9 +83,6 @@ jobs:
   gitleaks:
     name: Gitleaks secret detection
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: write
     steps:
       - name: Checkout target repository history
         uses: actions/checkout@v6
@@ -204,12 +201,13 @@ jobs:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          GHCR_READ_TOKEN: ${{ secrets.GHCR_READ_TOKEN }}
         run: |
-          if [ -n "$DEPLOY_HOST" ] && [ -n "$DEPLOY_USER" ] && [ -n "$DEPLOY_SSH_KEY" ]; then
+          if [ -n "$DEPLOY_HOST" ] && [ -n "$DEPLOY_USER" ] && [ -n "$DEPLOY_SSH_KEY" ] && [ -n "$GHCR_READ_TOKEN" ]; then
             echo "configured=true" >> "$GITHUB_OUTPUT"
           else
             echo "configured=false" >> "$GITHUB_OUTPUT"
-            echo "Deployment secrets are not configured. Deployment skipped."
+            echo "Deployment secrets are incomplete. Deployment skipped."
           fi
 
   deploy:
@@ -235,3 +233,54 @@ jobs:
             docker run -d --name fitops-app --restart unless-stopped -p 80:8000 "$IMAGE:${{ github.sha }}"
             sleep 8
             curl --fail http://localhost/api/health
+
+  report-status:
+    name: Report validation status to application repository
+    needs:
+      - application-tests
+      - ml-validation
+      - gitleaks
+      - bandit
+      - trivy
+      - docker-build
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish commit status
+        uses: actions/github-script@v8
+        env:
+          TARGET_OWNER: ${{ inputs.target_owner }}
+          TARGET_REPO: ${{ inputs.target_repo }}
+          TARGET_REF: ${{ inputs.target_ref }}
+          VALIDATION_RESULTS: ${{ toJSON(needs) }}
+        with:
+          github-token: ${{ secrets.TARGET_REPO_TOKEN }}
+          script: |
+            const owner = process.env.TARGET_OWNER;
+            const repo = process.env.TARGET_REPO;
+            const ref = process.env.TARGET_REF;
+            const results = JSON.parse(process.env.VALIDATION_RESULTS);
+
+            const failed = Object.values(results).some(
+              job => job.result !== 'success'
+            );
+
+            const commit = await github.rest.repos.getCommit({
+              owner,
+              repo,
+              ref
+            });
+
+            await github.rest.repos.createCommitStatus({
+              owner,
+              repo,
+              sha: commit.data.sha,
+              state: failed ? 'failure' : 'success',
+              context: 'FitOps Central CI',
+              description: failed
+                ? 'One or more validation jobs failed'
+                : 'All validation jobs passed',
+              target_url: `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`
+            });
+
+            core.info(`Validation results: ${JSON.stringify(results)}`);
