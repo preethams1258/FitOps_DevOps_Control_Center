@@ -1,0 +1,114 @@
+
+name: FitOps Automatic PR Monitor
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fitops-pr-monitor
+  cancel-in-progress: false
+
+jobs:
+  detect-pull-requests:
+    name: Detect and validate application PRs
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Scan open PRs and dispatch central CI
+        uses: actions/github-script@v8
+        env:
+          TARGET_OWNER: preethams1258
+          TARGET_REPO: FitOps_Base_Application
+          CONTROL_OWNER: ${{ github.repository_owner }}
+          CONTROL_REPO: ${{ github.event.repository.name }}
+
+        with:
+          github-token: ${{ secrets.TARGET_REPO_TOKEN }}
+          script: |
+            const targetOwner = process.env.TARGET_OWNER;
+            const targetRepo = process.env.TARGET_REPO;
+            const controlOwner = process.env.CONTROL_OWNER;
+            const controlRepo = process.env.CONTROL_REPO;
+
+            const context = "FitOps Central CI";
+
+            const prs = await github.paginate(
+              github.rest.pulls.list,
+              {
+                owner: targetOwner,
+                repo: targetRepo,
+                state: "open",
+                per_page: 100
+              }
+            );
+
+            core.info(`Found ${prs.length} open pull request(s).`);
+
+            for (const pr of prs) {
+              const sha = pr.head.sha;
+
+              core.info(`Checking PR #${pr.number}: ${pr.head.ref}`);
+
+              const statuses = await github.paginate(
+                github.rest.repos.listCommitStatusesForRef,
+                {
+                  owner: targetOwner,
+                  repo: targetRepo,
+                  ref: sha,
+                  per_page: 100
+                }
+              );
+
+              const previous = statuses.find(
+                status => status.context === context
+              );
+
+              if (previous) {
+                const ageMinutes =
+                  (Date.now() - new Date(previous.created_at).getTime()) / 60000;
+
+                if (
+                  previous.state !== "pending" ||
+                  ageMinutes < 30
+                ) {
+                  core.info(
+                    `Skipping PR #${pr.number}; status is ${previous.state}.`
+                  );
+                  continue;
+                }
+
+                core.warning(
+                  `PR #${pr.number} has a stale pending status. Retrying.`
+                );
+              }
+
+              await github.rest.repos.createCommitStatus({
+                owner: targetOwner,
+                repo: targetRepo,
+                sha,
+                state: "pending",
+                context,
+                description: "Central CI validation queued"
+              });
+
+              await github.rest.actions.createWorkflowDispatch({
+                owner: controlOwner,
+                repo: controlRepo,
+                workflow_id: "central-ci-cd.yml",
+                ref: "main",
+                inputs: {
+                  target_owner: targetOwner,
+                  target_repo: targetRepo,
+                  target_ref: sha
+                }
+              });
+
+              core.info(
+                `Dispatched central CI for PR #${pr.number}, commit ${sha}.`
+              );
+            }
