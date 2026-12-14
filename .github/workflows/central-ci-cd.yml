@@ -230,8 +230,9 @@ jobs:
 
           echo "Render deployment request accepted."
 
+
   report-status:
-    name: Report validation status to application repository
+    name: Report validation and deployment status
     needs:
       - application-tests
       - ml-validation
@@ -239,6 +240,8 @@ jobs:
       - bandit
       - trivy
       - docker-build
+      - publish
+      - render-deploy
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -259,9 +262,29 @@ jobs:
             const mode = process.env.TARGET_MODE;
             const results = JSON.parse(process.env.VALIDATION_RESULTS);
 
-            const failed = Object.values(results).some(
-              job => job.result !== "success"
+            const validationJobs = [
+              "application-tests",
+              "ml-validation",
+              "gitleaks",
+              "bandit",
+              "trivy",
+              "docker-build"
+            ];
+
+            const productionJobs = [
+              "publish",
+              "render-deploy"
+            ];
+
+            const requiredJobs = mode === "production"
+              ? [...validationJobs, ...productionJobs]
+              : validationJobs;
+
+            const failedJobs = requiredJobs.filter(
+              name => results[name]?.result !== "success"
             );
+
+            const failed = failedJobs.length > 0;
 
             const commit = await github.rest.repos.getCommit({
               owner,
@@ -278,9 +301,12 @@ jobs:
                 ? "FitOps Production CI"
                 : "FitOps Central CI",
               description: failed
-                ? "One or more validation jobs failed"
-                : "All validation jobs passed",
+                ? `Failed: ${failedJobs.join(", ")}`
+                : mode === "production"
+                  ? "Validation passed and Render deployment triggered"
+                  : "All validation jobs passed",
               target_url: `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`
             });
 
-            core.info(`Validation results: ${JSON.stringify(results)}`);
+            core.info(`Required jobs: ${requiredJobs.join(", ")}`);
+            core.info(`Failed jobs: ${failedJobs.join(", ") || "None"}`);
