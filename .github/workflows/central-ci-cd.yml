@@ -17,6 +17,14 @@ on:
         required: true
         default: main
         type: string
+      target_mode:
+        description: Validation only or production deployment
+        required: true
+        type: choice
+        options:
+          - pull_request
+          - production
+        default: pull_request
 
 permissions:
   contents: read
@@ -26,7 +34,6 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-
   application-tests:
     name: Application tests
     runs-on: ubuntu-latest
@@ -154,7 +161,7 @@ jobs:
         run: docker build -t fitops-target:${{ github.sha }} .
 
   publish:
-    name: Publish validated image
+    name: Publish validated image to GHCR
     needs:
       - application-tests
       - ml-validation
@@ -162,11 +169,13 @@ jobs:
       - bandit
       - trivy
       - docker-build
-    if: ${{ inputs.target_ref == 'main' }}
+    if: ${{ inputs.target_mode == 'production' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+    outputs:
+      image_tag: ${{ steps.image.outputs.image_tag }}
     steps:
       - name: Checkout target application
         uses: actions/checkout@v6
@@ -175,64 +184,51 @@ jobs:
           ref: ${{ inputs.target_ref }}
           token: ${{ secrets.TARGET_REPO_TOKEN }}
 
-      - name: Login to GHCR
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Get application commit SHA
+        id: image
+        run: |
+          echo "image_tag=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-      - name: Build and publish
+      - name: Login to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io \
+            -u "${{ github.actor }}" --password-stdin
+
+      - name: Build and publish image
         env:
           OWNER: ${{ inputs.target_owner }}
           REPO: ${{ inputs.target_repo }}
+          IMAGE_TAG: ${{ steps.image.outputs.image_tag }}
         run: |
           IMAGE="ghcr.io/$(echo "$OWNER" | tr '[:upper:]' '[:lower:]')/$(echo "$REPO" | tr '[:upper:]' '[:lower:]')"
-          docker build -t "$IMAGE:${{ github.sha }}" .
-          docker push "$IMAGE:${{ github.sha }}"
 
-  deployment-config:
-    name: Check deployment configuration
+          docker build -t "$IMAGE:$IMAGE_TAG" -t "$IMAGE:latest" .
+          docker push "$IMAGE:$IMAGE_TAG"
+          docker push "$IMAGE:latest"
+
+  render-deploy:
+    name: Trigger Render deployment
     needs: publish
-    if: ${{ inputs.target_ref == 'main' }}
+    if: ${{ inputs.target_mode == 'production' }}
     runs-on: ubuntu-latest
-    outputs:
-      configured: ${{ steps.check.outputs.configured }}
     steps:
-      - name: Check deployment secrets
-        id: check
+      - name: Trigger Render deploy hook
         env:
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
-          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          GHCR_READ_TOKEN: ${{ secrets.GHCR_READ_TOKEN }}
+          RENDER_DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
+          IMAGE_TAG: ${{ needs.publish.outputs.image_tag }}
         run: |
-          if [ -n "$DEPLOY_HOST" ] && [ -n "$DEPLOY_USER" ] && [ -n "$DEPLOY_SSH_KEY" ] && [ -n "$GHCR_READ_TOKEN" ]; then
-            echo "configured=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "configured=false" >> "$GITHUB_OUTPUT"
-            echo "Deployment secrets are incomplete. Deployment skipped."
+          if [ -z "$RENDER_DEPLOY_HOOK" ]; then
+            echo "RENDER_DEPLOY_HOOK secret is missing."
+            exit 1
           fi
 
-  deploy:
-    name: Deploy validated application
-    needs: [publish, deployment-config]
-    if: ${{ inputs.target_ref == 'main' && needs.deployment-config.outputs.configured == 'true' }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Deploy container on Ubuntu server
-        uses: appleboy/ssh-action@v1.2.0
-        with:
-          host: ${{ secrets.DEPLOY_HOST }}
-          username: ${{ secrets.DEPLOY_USER }}
-          key: ${{ secrets.DEPLOY_SSH_KEY }}
-          script: |
-            IMAGE="ghcr.io/${{ inputs.target_owner }}/${{ inputs.target_repo }}"
-            IMAGE=$(echo "$IMAGE" | tr '[:upper:]' '[:lower:]')
+          echo "Triggering Render deployment for image tag: $IMAGE_TAG"
+          curl --fail --silent --show-error \
+            --request POST "$RENDER_DEPLOY_HOOK"
 
-            echo "${{ secrets.GHCR_READ_TOKEN }}" | docker login ghcr.io -u "${{ inputs.target_owner }}" --password-stdin
-            docker pull "$IMAGE:${{ github.sha }}"
-            docker stop fitops-app || true
-            docker rm fitops-app || true
-            docker run -d --name fitops-app --restart unless-stopped -p 80:8000 "$IMAGE:${{ github.sha }}"
-            sleep 8
-            curl --fail http://localhost/api/health
+          echo "Render deployment request accepted."
 
   report-status:
     name: Report validation status to application repository
@@ -252,6 +248,7 @@ jobs:
           TARGET_OWNER: ${{ inputs.target_owner }}
           TARGET_REPO: ${{ inputs.target_repo }}
           TARGET_REF: ${{ inputs.target_ref }}
+          TARGET_MODE: ${{ inputs.target_mode }}
           VALIDATION_RESULTS: ${{ toJSON(needs) }}
         with:
           github-token: ${{ secrets.TARGET_REPO_TOKEN }}
@@ -259,10 +256,11 @@ jobs:
             const owner = process.env.TARGET_OWNER;
             const repo = process.env.TARGET_REPO;
             const ref = process.env.TARGET_REF;
+            const mode = process.env.TARGET_MODE;
             const results = JSON.parse(process.env.VALIDATION_RESULTS);
 
             const failed = Object.values(results).some(
-              job => job.result !== 'success'
+              job => job.result !== "success"
             );
 
             const commit = await github.rest.repos.getCommit({
@@ -275,11 +273,13 @@ jobs:
               owner,
               repo,
               sha: commit.data.sha,
-              state: failed ? 'failure' : 'success',
-              context: 'FitOps Central CI',
+              state: failed ? "failure" : "success",
+              context: mode === "production"
+                ? "FitOps Production CI"
+                : "FitOps Central CI",
               description: failed
-                ? 'One or more validation jobs failed'
-                : 'All validation jobs passed',
+                ? "One or more validation jobs failed"
+                : "All validation jobs passed",
               target_url: `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`
             });
 

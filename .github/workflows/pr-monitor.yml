@@ -14,12 +14,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  detect-pull-requests:
-    name: Detect and validate application PRs
+  detect-and-dispatch:
+    name: Detect PRs and production commits
     runs-on: ubuntu-latest
 
     steps:
-      - name: Scan open PRs and dispatch central CI
+      - name: Scan PRs and main branch
         uses: actions/github-script@v8
         env:
           TARGET_OWNER: preethams1258
@@ -35,8 +35,68 @@ jobs:
             const controlOwner = process.env.CONTROL_OWNER;
             const controlRepo = process.env.CONTROL_REPO;
 
-            const statusContext = "FitOps Central CI";
+            async function dispatch(ref, mode) {
+              await github.rest.actions.createWorkflowDispatch({
+                owner: controlOwner,
+                repo: controlRepo,
+                workflow_id: "central-ci-cd.yml",
+                ref: "main",
+                inputs: {
+                  target_owner: targetOwner,
+                  target_repo: targetRepo,
+                  target_ref: ref,
+                  target_mode: mode
+                }
+              });
+            }
 
+            async function checkAndDispatch(sha, context, mode, description) {
+              const statuses = await github.paginate(
+                github.rest.repos.listCommitStatusesForRef,
+                {
+                  owner: targetOwner,
+                  repo: targetRepo,
+                  ref: sha,
+                  per_page: 100
+                }
+              );
+
+              const previous = statuses.find(
+                status => status.context === context
+              );
+
+              if (previous) {
+                const ageMinutes =
+                  (Date.now() - new Date(previous.created_at).getTime()) / 60000;
+
+                if (
+                  previous.state !== "pending" ||
+                  ageMinutes < 30
+                ) {
+                  core.info(
+                    `Skipping ${mode} ${sha}; status is ${previous.state}.`
+                  );
+                  return;
+                }
+
+                core.warning(`Retrying stale pending ${mode} status.`);
+              }
+
+              await github.rest.repos.createCommitStatus({
+                owner: targetOwner,
+                repo: targetRepo,
+                sha,
+                state: "pending",
+                context,
+                description
+              });
+
+              await dispatch(sha, mode);
+
+              core.info(`Dispatched ${mode} workflow for ${sha}.`);
+            }
+
+            // 1. Detect open PRs and validate their latest commits.
             const prs = await github.paginate(
               github.rest.pulls.list,
               {
@@ -50,65 +110,29 @@ jobs:
             core.info(`Found ${prs.length} open pull request(s).`);
 
             for (const pr of prs) {
-              const sha = pr.head.sha;
-
-              core.info(`Checking PR #${pr.number}: ${pr.head.ref}`);
-
-              const statuses = await github.paginate(
-                github.rest.repos.listCommitStatusesForRef,
-                {
-                  owner: targetOwner,
-                  repo: targetRepo,
-                  ref: sha,
-                  per_page: 100
-                }
-              );
-
-              const previous = statuses.find(
-                status => status.context === statusContext
-              );
-
-              if (previous) {
-                const ageMinutes =
-                  (Date.now() - new Date(previous.created_at).getTime()) / 60000;
-
-                if (
-                  previous.state !== "pending" ||
-                  ageMinutes < 30
-                ) {
-                  core.info(
-                    `Skipping PR #${pr.number}; status is ${previous.state}.`
-                  );
-                  continue;
-                }
-
-                core.warning(
-                  `PR #${pr.number} has a stale pending status. Retrying.`
-                );
-              }
-
-              await github.rest.repos.createCommitStatus({
-                owner: targetOwner,
-                repo: targetRepo,
-                sha,
-                state: "pending",
-                context: statusContext,
-                description: "Central CI validation queued"
-              });
-
-              await github.rest.actions.createWorkflowDispatch({
-                owner: controlOwner,
-                repo: controlRepo,
-                workflow_id: "central-ci-cd.yml",
-                ref: "main",
-                inputs: {
-                  target_owner: targetOwner,
-                  target_repo: targetRepo,
-                  target_ref: sha
-                }
-              });
-
-              core.info(
-                `Dispatched central CI for PR #${pr.number}, commit ${sha}.`
+              await checkAndDispatch(
+                pr.head.sha,
+                "FitOps Central CI",
+                "pull_request",
+                "Central CI validation queued"
               );
             }
+
+            // 2. Detect the latest commit on main and deploy it
+            //    only after all central validation jobs pass.
+            const branch = await github.rest.repos.getBranch({
+              owner: targetOwner,
+              repo: targetRepo,
+              branch: "main"
+            });
+
+            const mainSha = branch.data.commit.sha;
+
+            core.info(`Current main commit: ${mainSha}`);
+
+            await checkAndDispatch(
+              mainSha,
+              "FitOps Production CI",
+              "production",
+              "Production validation and deployment queued"
+            );
